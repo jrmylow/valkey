@@ -2215,4 +2215,41 @@ test "Raft proto: a reset node still ignores its old leader after a restart" {
     }
 }
 
+test "Raft proto: ADDVOTER and DELVOTER are rejected inside MULTI" {
+    start_server {overrides {cluster-enabled yes cluster-protocol raft cluster-node-timeout 1000}} {
+        # --------------------------------------------------------------------------
+        # L leads a cluster of L and us (voters) and F (learner)
+        # ADDVOTER and DELVOTER block the client until the change commits
+        # This shouldn't happen inside MULTI/EXEC
+        # --------------------------------------------------------------------------
+        set cport [expr {[srv 0 port] + 10000}]
+
+        # Setup
+        set self_id [R 0 CLUSTER MYID]
+        set self_addr "127.0.0.1:[srv 0 port]@$cport,,tls-port=0,shard-id=[string repeat a 40]"
+        set l_id [string repeat "1" 40]
+        set l_addr "127.0.0.1:9991@19991,,tls-port=0,shard-id=[string repeat b 40]"
+        set f_id [string repeat "f" 40]
+        set f_addr "127.0.0.1:9992@19992,,tls-port=0,shard-id=[string repeat c 40]"
+
+        # L leads a cluster of L and us (voters) and F (learner)
+        set fd [raft_connect_fake_node 127.0.0.1 $cport $l_id $l_addr]
+        raft_send $fd "MEET cluster"
+        assert_match "ADD_ME*" [raft_recv $fd]
+        raft_send $fd "AE $l_id 1 0 0 3 0 3\n1 NODE_JOIN $l_id $l_addr voter\n1 NODE_JOIN $self_id $self_addr voter\n1 NODE_JOIN $f_id $f_addr learner"
+        assert_match "AE_ACK 1 1 3 *" [raft_recv_until $fd "AE_ACK *"]
+
+        # Each is rejected inside EXEC, and we're still up
+        foreach {sub id} [list addvoter $f_id delvoter $l_id] {
+            r multi
+            r cluster $sub $id
+            catch {r exec} res
+            assert_match "*not allowed inside MULTI*" $res
+        }
+        assert_equal PONG [r ping]
+
+        close $fd
+    }
+}
+
 } ;# tags
